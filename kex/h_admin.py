@@ -17,6 +17,7 @@ GROUPS = {
     "lim": ("📏 Plan limitleri", [f"{k}_{p}" for p in C.PLANS for k in ("cap", "mem")] + ["autorestart_max"]),
     "cmp": ("⚡ Compute & Site limitleri", ["compute_workers"] + [f"{k}_{p}" for p in C.PLANS for k in ("jobt", "jobm", "sites", "sitemb")]),
     "sys": ("🧰 Sistem", ["backup_hours", "report_hour", "pay_info"]),
+    "wm": ("💧 Filigran", ["watermark_enabled", "watermark_text", "watermark_link"]),
 }
 
 
@@ -60,7 +61,7 @@ def p_home(call, u, *_):
         [btn("📣 Zorunlu Kanal", "adm:chan"), btn("🎨 Emoji", "adm:emoji:0")],
         [btn("📢 Duyuru", "adm:bc"), btn(f"🎟 Destek ({tk})", "tk:list")],
         [btn("📊 Sağlık", "adm:health"), btn("💾 Yedek al", "adm:bk")],
-        [btn("📜 Kayıtlar", "adm:logs")],
+        [btn("💧 Filigran", "adm:sg:wm"), btn("📜 Kayıtlar", "adm:logs")],
         nav(C.OWNER_ID, None),
     ]
     render(call, txt, kb(*rows))

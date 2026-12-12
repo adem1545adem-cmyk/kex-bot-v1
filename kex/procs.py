@@ -280,6 +280,11 @@ def build_env(p: dict) -> dict:
         env["PYTHONPATH"] = str(d / ".deps")
     if (d / "node_modules").is_dir():
         env["NODE_PATH"] = str(d / "node_modules")
+    # Filigran environment variable'ları (botlar okuyabilir)
+    if db.get("watermark_enabled"):
+        env["KEX_WATERMARK"] = "1"
+        env["KEX_WATERMARK_TEXT"] = db.get("watermark_text") or ""
+        env["KEX_WATERMARK_LINK"] = db.get("watermark_link") or ""
     for r in db.q("SELECT key,value FROM project_env WHERE project_id=?", (p["id"],)):
         env[r["key"]] = r["value"]
     return env

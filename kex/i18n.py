@@ -304,6 +304,9 @@ SET_LABEL = {
     "autorestart_max": ("Saatlik oto-restart limiti", "Auto-restart per hour"), "compute_workers": ("Compute işçi sayısı", "Compute workers"),
     "backup_hours": ("Yedek aralığı (saat)", "Backup interval (h)"), "report_hour": ("Günlük rapor saati", "Daily report hour"),
     "pay_info": ("Ödeme bilgisi metni", "Payment info text"),
+    "watermark_enabled": ("Filigran aktif", "Watermark enabled"),
+    "watermark_text": ("Filigran metni", "Watermark text"),
+    "watermark_link": ("Filigran linki", "Watermark link"),
 }
 # yalnızca kod içinde dinamik kullanılan ek anahtarlar için
 TR.update({})
