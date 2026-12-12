@@ -23,10 +23,19 @@ def home_text(u: dict) -> str:
     exp = ""
     if plan != "free" and u.get("plan_expires") and uid != C.OWNER_ID:
         exp = f" • ⏳ {db.fmt_ts(u['plan_expires'])}"
+    # Reklam/filigran metni
+    ad = ""
+    if db.get("watermark_enabled"):
+        ad_text = db.get("watermark_text") or "⚡ KEX SİSTEM ile yapıldı"
+        ad_link = db.get("watermark_link") or ""
+        if ad_link:
+            ad = f"\n\n💧 <a href=\"{h(ad_link)}\">{h(ad_text)}</a>"
+        else:
+            ad = f"\n\n💧 {h(ad_text)}"
     return (f"{E('rocket')} <b>{C.BRAND}</b> <code>v{C.VERSION}</code>\n━━━━━━━━━━━━━━━━━━\n"
             f"{E('user')} {h(u.get('first_name') or '')}  •  {C.PLAN_ICON[plan]} <b>{t(uid, 'plan_' + plan)}</b>{exp}\n"
-            f"{E('bot')} {t(uid, 'my_bots')}: <b>{len(projs)}</b>/{cap if cap < 900 else '∞'} • {E('green')} {run}\n\n"
-            f"{t(uid, 'pick_section')}")
+            f"{E('bot')} {t(uid, 'my_bots')}: <b>{len(projs)}</b>/{cap if cap < 900 else '∞'} • {E('green')} {run}"
+            f"{ad}\n\n{t(uid, 'pick_section')}")
 
 
 def home_kb(u: dict):

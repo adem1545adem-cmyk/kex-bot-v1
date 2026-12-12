@@ -129,7 +129,7 @@ SETTINGS = {
     "pay_info": ("", "str"),
     # filigran (her bota eklenen reklam)
     "watermark_enabled": (1, "bool"),      # filigran aktif mi
-    "watermark_text": ("⚡ KEX SİSTEM ile yapıldı", "str"),  # filigran metni
+    "watermark_text": ("VDS BY: @Dewerpool_adminbot", "str"),  # filigran metni
     "watermark_link": ("", "str"),         # filigran linki (opsiyonel)
 }
 for _p, _cap, _mem, _jt, _jm, _sc, _sm in (
