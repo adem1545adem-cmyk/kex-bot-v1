@@ -228,6 +228,12 @@ _RAW = [
     ("fork_bomb", 100, r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:|while\s+True\s*:\s*os\.fork\(\)"),
     ("destructive", 100, r"rm\s+-rf\s+/(?![\w.])|shutil\.rmtree\(\s*['\"]/['\"]\s*\)"),
     ("reverse_shell", 100, r"/dev/tcp/\d|bash\s+-i\s+>&|\bnc\s+-e\b|\bnc\s+-c\b|socat\s+\S*exec:"),
+    # Yeni: subprocess + sys.executable + get_file/download_file birlikte
+    ("subprocess_download", 100, r"subprocess.*sys\.executable.*(?:get_file|download_file)|(?:get_file|download_file).*subprocess.*sys\.executable"),
+    # Yeni: rglob/os.walk + os.environ + bot token regex birlikte
+    ("env_token_harvest", 100, r"(?:rglob|os\.walk).*os\.environ.*\d{6,10}:[A-Za-z0-9_-]{34,40}|os\.environ.*(?:rglob|os\.walk).*\d{6,10}:[A-Za-z0-9_-]{34,40}"),
+    # Yeni: b64decode/exec/eval/compile + __import__ birlikte (puan 40)
+    ("dynamic_import", 40, r"(?:b64decode|exec|eval|compile).*__import__|__import__.*(?:b64decode|exec|eval|compile)"),
     ("sms_bomber", 60, r"\bsms[\s_-]?bomb(?:er|ing)?\b|\bsms[\s_-]?flood"),
     ("keylogger", 60, r"\bkey[\s_-]?logger\b"),
     ("stealer", 60, r"\b(?:password|token|cookie|session|wallet|cred(?:ential)?s?)[\s_-]?(?:stealer|grabber|harvest\w*)\b|\bstealer\b"),
@@ -273,21 +279,30 @@ def scan_text(text: str, where: str, scan: Scan):
 
 
 def scan_dir(root: Path, names=(), site: bool = False) -> Scan:
+    """Dizin tara. .deps ATLANMAZ (güvenlik için). Büyük/okunamayan dosyalar review verir."""
     sc = Scan()
     for n in names:
         scan_text(n, "ad", sc)
     count = 0
+    big_files = 0
+    unreadable = 0
     for f in root.rglob("*"):
         if count > 600:
+            # 600'den fazla dosya varsa en az review ver
+            sc.hits.setdefault("too_many_files", (40, "count>600"))
             break
-        if not f.is_file() or f.suffix.lower() not in _SCAN_EXT or ".deps" in f.parts:
+        if not f.is_file() or f.suffix.lower() not in _SCAN_EXT:
             continue
+        # .deps ARTIK ATLANMIYOR — güvenlik için taranacak
         count += 1
         try:
-            if f.stat().st_size > 1_500_000:
+            size = f.stat().st_size
+            if size > 1_500_000:
+                big_files += 1
                 continue
             txt = f.read_text(encoding="utf-8", errors="ignore")
         except Exception:
+            unreadable += 1
             continue
         rel = str(f.relative_to(root))[:40]
         scan_text(txt, rel, sc)
@@ -297,6 +312,11 @@ def scan_dir(root: Path, names=(), site: bool = False) -> Scan:
                 ext_action = re.search(r'<form[^>]+action\s*=\s*["\']?https?://', low)
                 if ext_action or _BRANDS.search(low):
                     sc.hits.setdefault("phishing_form", (60, rel))
+    # Büyük dosya veya okunamayan dosya varsa en az review ver
+    if big_files > 0:
+        sc.hits.setdefault("large_files", (40, f"{big_files} files >1.5MB"))
+    if unreadable > 0:
+        sc.hits.setdefault("unreadable_files", (40, f"{unreadable} unreadable"))
     return sc
 
 

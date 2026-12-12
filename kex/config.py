@@ -19,7 +19,7 @@ def _int(name: str, default: int) -> int:
 
 # ── Kimlik bilgileri (Railway Variables) ─────────────────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER_ID = _int("OWNER_ID", 8474072848)
+OWNER_ID = _int("OWNER_ID", 0)  # 0 = tanımsız; yoksa bot başlatılmaz
 
 # ── Zorunlu kanal ────────────────────────────────────────────────────────────
 # Özel kanalda (t.me/+xxxx) üyelik kontrolü için botun kanalda YÖNETİCİ olması ve
@@ -97,8 +97,8 @@ SETTINGS = {
     "premium_emoji": (1, "bool"),
     "icon_buttons": (0, "bool"),          # deneysel: buton ikonu için premium emoji
     # onay sistemi
-    "require_approval": (0, "bool"),      # yeni kullanıcılar admin onayı beklesin
-    "approve_free_uploads": (0, "bool"),  # ücretsiz planın tüm yüklemeleri onaya düşsün
+    "require_approval": (1, "bool"),      # yeni kullanıcılar admin onayı beklesin
+    "approve_free_uploads": (1, "bool"),  # ücretsiz planın tüm yüklemeleri onaya düşsün
     "approve_sites": (1, "bool"),         # siteler yayına girmeden önce onay
     # zorunlu kanal
     "channel_enforce": (1, "bool"),

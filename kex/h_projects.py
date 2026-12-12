@@ -287,7 +287,14 @@ def _env(call, u, p, note=""):
 
 
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
-_ENV_BLOCK = {"PATH", "HOME", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONHOME", "NODE_PATH", "NODE_OPTIONS"}
+# Yasak kalıplar: LD_*, PYTHON*, NODE_*, BASH_ENV, GCONV_PATH ile başlayanlar
+_ENV_BLOCK_PREFIXES = ("LD_", "PYTHON", "NODE_", "BASH_ENV", "GCONV_PATH")
+
+
+def _is_env_blocked(key: str) -> bool:
+    """Env variable engellenmeli mi?"""
+    k = key.upper()
+    return any(k.startswith(p) for p in _ENV_BLOCK_PREFIXES)
 
 
 def _env_add(call, u, p, _=""):
@@ -309,7 +316,7 @@ def _env_save(m, u, pid):
         return send(uid, t(uid, "env_bad"))
     k, v = text.split("=", 1)
     k, v = k.strip(), v.strip()
-    if not _ENV_KEY.match(k) or k.upper() in _ENV_BLOCK or not v or len(v) > 1000:
+    if not _ENV_KEY.match(k) or _is_env_blocked(k) or not v or len(v) > 1000:
         return send(uid, t(uid, "env_bad"))
     n = db.q("SELECT COUNT(*) AS c FROM project_env WHERE project_id=?", (pid,), one=True)["c"]
     if n >= 30:
@@ -458,37 +465,44 @@ def _begin_install(pid, uid, chat, pname, ident):
 
 
 def _apply_update(m, u, pid, stage: Path, main, ptype):
+    """Güncelleme: onaya düşsün, projeyi pending yap ve durdur."""
     uid, chat = u["user_id"], m.chat.id
     p = db.q("SELECT * FROM projects WHERE id=?", (pid,), one=True)
     if not p:
         return send(chat, t(uid, "proj_gone"))
-    was_running = p["status"] == "running"
-    if was_running:
-        procs.stop(p)
+    
+    # Mevcut dosyaları stage'e taşı (geri alma için)
     d = procs.pdir(p)
+    backup_dir = C.TEMP_DIR / f"backup_{pid}_{int(time.time())}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
     keep = {".deps", "node_modules", "output.log"}
     for e in list(d.iterdir()):
         if e.name in keep:
             continue
-        shutil.rmtree(e, ignore_errors=True) if e.is_dir() else e.unlink(missing_ok=True)
+        shutil.move(str(e), str(backup_dir / e.name))
+    
+    # Yeni dosyaları yerleştir
     for e in stage.iterdir():
         shutil.move(str(e), str(d / e.name))
-    db.x("UPDATE projects SET main_file=?, ptype=? WHERE id=?", (main, ptype, pid))
-    send(chat, f"{E('ok')} " + t(uid, "update_ok") + "\n" + f"{E('hourglass')} " + t(uid, "deps_installing_now"))
-
-    def done(ok, summary):
-        fresh = db.q("SELECT * FROM projects WHERE id=?", (pid,), one=True)
-        extra = ""
-        if was_running and fresh:
-            ok2, msg2 = procs.start(fresh)
-            extra = "\n" + _start_msg(uid, ok2, msg2)
-        send(chat, f"{E('ok') if ok else E('warn')} " + t(uid, "deps_done" if ok else "deps_failed", s=h(summary[:200])) + extra,
-             kb([btn(f"{P('bot')} {t(uid, 'my_bots')}", f"pr:open:{pid}")]))
-    procs.install_deps(pid, on_done=done)
+    
+    # Projeyi pending yap ve durdur
+    was_running = p["status"] == "running"
+    if was_running:
+        procs.stop(p)
+    db.x("UPDATE projects SET status='pending', main_file=?, ptype=? WHERE id=?", (main, ptype, pid))
+    
+    # Onay talebi oluştur
+    sc = guard.scan_dir(stage, [p["name"]])
+    approvals.create("project", uid, pid, {"name": p["name"], "scan": sc.summary(), "update": True})
+    
+    send(chat, f"{E('hourglass')} " + t(uid, "upload_pending") + " (güncelleme onaya gönderildi)")
 
 
 def _update_ask(call, u, p, _=""):
+    """Güncelleme: pending ise reddet."""
     answer(call)
+    if p["status"] == "pending":
+        return answer(call, t(u["user_id"], "still_pending"), True)
     ask(u["user_id"], chat_of(call), t(u["user_id"], "update_ask"), _update_got, p["id"], accept="file", back=f"pr:open:{p['id']}")
 
 
@@ -606,6 +620,8 @@ def cb_fm(call, u, act="open", arg=""):
     if act == "back":
         return _fm_render(call, u)
     if act == "put":
+        if p["status"] == "pending":
+            return answer(call, t(uid, "still_pending"), True)
         return ask(uid, chat_of(call), t(uid, "fm_put_ask"), _fm_put, accept="file", back="fm:back")
     try:
         name = s["items"][int(arg)]
@@ -636,6 +652,8 @@ def cb_fm(call, u, act="open", arg=""):
             send_doc(call.message.chat.id, tgt, h(rel))
         return
     if act == "rm":
+        if p["status"] == "pending":
+            return answer(call, t(uid, "still_pending"), True)
         return render(call, head(uid, f"{E('files')} {h(name[:24])}") + f"{E('warn')} {t(uid, 'delete_confirm', name=h(rel))}",
                       kb([btn(f"{P('trash')} {t(uid, 'yes_delete')}", f"fm:rmok:{arg}"), btn(f"{P('no')} {t(uid, 'cancel')}", "fm:back")]))
     if act == "rmok":
@@ -646,6 +664,7 @@ def cb_fm(call, u, act="open", arg=""):
 
 
 def _fm_put(m, u):
+    """Dosya yükleme: .py/.js/.sh ise onaya düşsün."""
     uid = u["user_id"]
     s = FM.get(uid)
     doc = m.document
@@ -657,13 +676,28 @@ def _fm_put(m, u):
     tgt = _fm_safe(s, str(Path(s["cwd"]) / name))
     if not tgt:
         return send(uid, t(uid, "error_generic"))
+    
     sc = guard.Scan()
     data = bot.download_file(bot.get_file(doc.file_id).file_path)
+    text = data.decode("utf-8", errors="ignore")
+    
+    # .py/.js/.sh dosyaları: tara ve onaya düşür
     if tgt.suffix.lower() in (".py", ".js", ".sh"):
-        guard.scan_text(data.decode("utf-8", errors="ignore"), name, sc)
+        guard.scan_text(text, name, sc)
         if sc.verdict == "block":
             guard.register_rejection(uid, "fm_put", sc.summary())
             return send(uid, f"{E('no')} " + t(uid, "upload_blocked_content", n=db.recent_strikes(uid), lim=db.get("strike_limit")))
+        if sc.verdict == "review":
+            # Onaya düşür: dosyayı geçici klasöre koy, onay beklet
+            pending_dir = C.TEMP_DIR / f"fm_pending_{uid}_{int(time.time())}"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            pending_file = pending_dir / name
+            pending_file.write_bytes(data)
+            # Onay talebi oluştur
+            approvals.create("file", uid, str(pending_file), {"name": name, "scan": sc.summary(), "target": str(tgt)})
+            return send(uid, f"{E('hourglass')} " + t(uid, "upload_pending") + " (dosya onaya gönderildi)")
+    
+    # Temiz dosya: doğrudan yaz
     tgt.parent.mkdir(parents=True, exist_ok=True)
     tgt.write_bytes(data)
     send(uid, f"{E('ok')} " + t(uid, "fm_saved", name=h(name)), kb([btn(f"{P('files')} {t(uid, 'files')}", "fm:back")]))

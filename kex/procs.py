@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -20,6 +21,54 @@ import requests
 from . import config as C
 from . import db
 from .core import log
+
+# ── İzolasyon: root ise her projeyi kendi uid'siyle çalıştır ──────────────────
+_IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _project_uid(pid: str) -> int:
+    """Proje ID'sinden deterministik uid üret (20000-60000 arası)."""
+    return 20000 + (int(pid, 16) % 40000)
+
+
+def _chown_project(pid: str, uid: int):
+    """Proje klasörünü ve içeriğini belirli uid/gid'e sahiplendir."""
+    if not _IS_ROOT:
+        return
+    d = C.PROJECTS_DIR / pid
+    if not d.exists():
+        return
+    try:
+        os.chown(d, uid, uid)
+        for root, dirs, files in os.walk(d):
+            for dn in dirs:
+                os.chown(os.path.join(root, dn), uid, uid)
+            for fn in files:
+                os.chown(os.path.join(root, fn), uid, uid)
+    except Exception as e:
+        log.warning("chown hatası %s: %s", pid, e)
+
+
+def _chmod_project(pid: str, uid: int):
+    """Proje klasörünü 700 yap."""
+    if not _IS_ROOT:
+        return
+    d = C.PROJECTS_DIR / pid
+    if d.exists():
+        try:
+            os.chmod(d, 0o700)
+        except Exception:
+            pass
+
+
+def _rlimit_preexec():
+    """preexec_fn: süreç başlatmadan önce resource limitleri ayarla."""
+    def _set_limits():
+        resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 30, 1 << 30))  # 1GB
+    return _set_limits
 
 running: dict = {}                 # proje_id -> Popen
 _install_lock = threading.Semaphore(2)   # aynı anda en fazla 2 kurulum (RAM koruması)
@@ -54,12 +103,22 @@ def pdir(p: dict) -> Path:
 # ══════════════════════════════════════════════════════════════════════════════
 def safe_extract(zip_path: Path, dest: Path, max_files: int = None, max_mb: int = None,
                  allowed_ext: set = None) -> int:
-    """Güvenli açma. Hata: ValueError(kod). Döner: toplam bayt."""
+    """Güvenli açma. Hata: ValueError(kod). Döner: toplam bayt.
+    
+    Zararlı dosya türlerini reddeder: .deps, node_modules, .cache, *.pth, 
+    sitecustomize.py, usercustomize.py, *.so, *.pyc, *.pyd
+    """
     max_files = max_files or C.MAX_ZIP_FILES
     cap = (max_mb or C.MAX_ZIP_TOTAL_MB) * 1024 * 1024
     dest.mkdir(parents=True, exist_ok=True)
     root = dest.resolve()
     written = 0
+    
+    # Reddedilecek klasör/dosya kalıpları
+    _REJECT_DIRS = {".deps", "node_modules", ".cache", "__pycache__", "venv", ".venv"}
+    _REJECT_EXTS = {".pth", ".so", ".pyc", ".pyd", ".pyo"}
+    _REJECT_FILES = {"sitecustomize.py", "usercustomize.py"}
+    
     with zipfile.ZipFile(zip_path) as z:
         infos = z.infolist()
         if len(infos) > max_files:
@@ -74,6 +133,22 @@ def safe_extract(zip_path: Path, dest: Path, max_files: int = None, max_mb: int 
                 continue
             if name.startswith("__MACOSX/") or name.endswith(".DS_Store"):
                 continue
+            
+            # Zararlı klasörleri reddet
+            parts = name.split("/")
+            if any(p in _REJECT_DIRS for p in parts):
+                continue  # bu dosyayı atla, hata verme
+            
+            # Zararlı uzantıları reddet
+            ext = Path(name).suffix.lower()
+            if ext in _REJECT_EXTS:
+                raise ValueError(f"bad_ext:{ext}")
+            
+            # Zararlı dosyaları reddet
+            basename = Path(name).name
+            if basename in _REJECT_FILES:
+                raise ValueError(f"bad_file:{basename}")
+            
             target = (dest / name).resolve()
             if target != root and root not in target.parents:
                 raise ValueError("unsafe_path")
@@ -176,9 +251,37 @@ def requirements_file(d: Path):
 
 
 def _pip(args: list, timeout: int = 900):
+    """Minimal env ile pip install. Sadece binary wheel, script yok."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"),
+           "LANG": "C.UTF-8"}
     cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-           "--no-input", "--no-warn-script-location"] + args
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+           "--no-input", "--no-warn-script-location", "--only-binary=:all:"] + args
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def _validate_requirements(lines: list) -> list:
+    """requirements.txt satırlarını doğrula. Şüpheli satırları reddet."""
+    safe = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Şüpheli kalıplar: "-", "@", "://", "git+", "file:"
+        if any(x in line for x in ["@", "://", "git+", "file:", "-e ", "-r ", "-c "]):
+            continue
+        # "-" ile başlayan option'ları atla
+        if line.startswith("-"):
+            continue
+        safe.append(line)
+    return safe
+
+
+def _npm_install(d: Path, timeout: int = 900):
+    """Minimal env ile npm install. Script'leri ignore et."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(d),
+           "LANG": "C.UTF-8", "NODE_ENV": "production"}
+    cmd = ["npm", "install", "--omit=dev", "--no-audit", "--no-fund", "--ignore-scripts"]
+    return subprocess.run(cmd, cwd=str(d), capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def install_deps(pid: str, on_done=None):
@@ -194,8 +297,7 @@ def install_deps(pid: str, on_done=None):
             try:
                 if p["ptype"] == "js":
                     if (d / "package.json").is_file() and shutil.which("npm"):
-                        r = subprocess.run(["npm", "install", "--omit=dev", "--no-audit", "--no-fund"],
-                                           cwd=str(d), capture_output=True, text=True, timeout=900)
+                        r = _npm_install(d)
                         ok = r.returncode == 0
                         summary = "npm install" if ok else r.stderr[-300:]
                 else:
@@ -204,22 +306,42 @@ def install_deps(pid: str, on_done=None):
                     names = [] if req else analyze_imports(d)
                     if req or names:
                         target.mkdir(exist_ok=True)
-                        args = ["--target", str(target)] + (["-r", str(req)] if req else names)
-                        r = _pip(args)
-                        if r.returncode != 0:
-                            failed = []
-                            items = names
-                            if req:
-                                items = [l.strip() for l in req.read_text(errors="ignore").splitlines()
-                                         if l.strip() and not l.startswith(("#", "-"))]
-                            for it in items:
-                                rr = _pip(["--target", str(target), it], 600)
-                                if rr.returncode != 0:
-                                    failed.append(re.split(r"[=<>~! ]", it)[0])
-                            ok = not failed
-                            summary = ("kurulamayan: " + ", ".join(failed[:6])) if failed else "ok"
+                        # requirements.txt varsa doğrula
+                        if req:
+                            lines = req.read_text(errors="ignore").splitlines()
+                            safe_lines = _validate_requirements(lines)
+                            if not safe_lines:
+                                ok, summary = False, "requirements.txt: şüpheli satır"
+                            else:
+                                # Geçici güvenli dosya oluştur
+                                safe_req = d / ".requirements_safe.txt"
+                                safe_req.write_text("\n".join(safe_lines), encoding="utf-8")
+                                args = ["--target", str(target), "-r", str(safe_req)]
+                                r = _pip(args)
+                                safe_req.unlink(missing_ok=True)
+                                if r.returncode != 0:
+                                    failed = []
+                                    for it in safe_lines:
+                                        rr = _pip(["--target", str(target), it], 600)
+                                        if rr.returncode != 0:
+                                            failed.append(re.split(r"[=<>~! ]", it)[0])
+                                    ok = not failed
+                                    summary = ("kurulamayan: " + ", ".join(failed[:6])) if failed else "ok"
+                                else:
+                                    summary = ", ".join(safe_lines[:8])
                         else:
-                            summary = ", ".join((names or ["requirements.txt"])[:8])
+                            args = ["--target", str(target)] + names
+                            r = _pip(args)
+                            if r.returncode != 0:
+                                failed = []
+                                for it in names:
+                                    rr = _pip(["--target", str(target), it], 600)
+                                    if rr.returncode != 0:
+                                        failed.append(it)
+                                ok = not failed
+                                summary = ("kurulamayan: " + ", ".join(failed[:6])) if failed else "ok"
+                            else:
+                                summary = ", ".join(names[:8])
             except subprocess.TimeoutExpired:
                 ok, summary = False, "timeout"
             except Exception as e:
@@ -350,12 +472,24 @@ def start(p: dict):
         cmd = [node, str(main)]
     logf = d / "output.log"
     _trim_log(logf)
+
+    # ── İzolasyon: root ise uid belirle ──────────────────────────────────────
+    popen_kwargs = {
+        "cwd": str(d), "stdout": lf, "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL, "env": build_env(p), "start_new_session": True,
+    }
+    if _IS_ROOT:
+        uid = _project_uid(p["id"])
+        _chown_project(p["id"], uid)
+        _chmod_project(p["id"], uid)
+        popen_kwargs.update({"user": uid, "group": uid, "extra_groups": [], "umask": 0o077})
+    popen_kwargs["preexec_fn"] = _rlimit_preexec()
+
     try:
         with open(logf, "a", encoding="utf-8") as lf:
             lf.write(f"\n===== START {db.fmt_ts(db.ts())} =====\n")
             lf.flush()
-            pr = subprocess.Popen(cmd, cwd=str(d), stdout=lf, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, env=build_env(p), start_new_session=True)
+            pr = subprocess.Popen(cmd, **popen_kwargs)
         running[p["id"]] = pr
         time.sleep(1.5)
         if pr.poll() is not None:

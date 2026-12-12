@@ -57,6 +57,12 @@ def _shutdown(*_):
 def main():
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    
+    # OWNER_ID kontrolü: yoksa başlatılmaz
+    if not C.OWNER_ID:
+        log.critical("OWNER_ID tanımlı değil! Railway > Variables kısmına OWNER_ID ekle.")
+        sys.exit(1)
+    
     try:
         bot.remove_webhook()
     except Exception:
@@ -70,6 +76,16 @@ def main():
     log.info("⚡ %s v%s — @%s", C.BRAND, C.VERSION, me.username)
     log.info("👑 Owner: %s | 📂 Veri: %s", C.OWNER_ID, C.DATA_DIR)
     log.info("=" * 56)
+    
+    # İzolasyon uyarısı: root değilse owner'a bildir
+    from kex import procs
+    if not procs._IS_ROOT:
+        try:
+            from kex.ui import send
+            send(C.OWNER_ID, "⚠️ <b>İzolasyon yok</b>\nBot root olarak çalışmıyor. Proje süreçleri ayrı kullanıcıyla çalıştırılamıyor.")
+        except Exception:
+            pass
+    
     db.ensure_user(C.OWNER_ID)
     _commands()
     sites.start_server()

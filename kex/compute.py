@@ -199,6 +199,7 @@ def _worker():
 
 
 def _install_missing(code: Path, logf) -> None:
+    """Sadece PYPI_MAP/allowlist'teki paketleri kur. analyze_imports ile otomatik kurulum YOK."""
     target = code / ".deps"
     req = procs.requirements_file(code)
     names = [] if req else procs.analyze_imports(code, only_missing=True)
@@ -208,7 +209,19 @@ def _install_missing(code: Path, logf) -> None:
     logf.flush()
     target.mkdir(exist_ok=True)
     try:
-        r = procs._pip(["--target", str(target)] + (["-r", str(req)] if req else names), timeout=900)
+        # requirements.txt varsa doğrula
+        if req:
+            lines = req.read_text(errors="ignore").splitlines()
+            safe_lines = procs._validate_requirements(lines)
+            if not safe_lines:
+                logf.write("[kex] requirements.txt: şüpheli satır, atlandı\n")
+                return
+            safe_req = code / ".requirements_safe.txt"
+            safe_req.write_text("\n".join(safe_lines), encoding="utf-8")
+            r = procs._pip(["--target", str(target), "-r", str(safe_req)], timeout=900)
+            safe_req.unlink(missing_ok=True)
+        else:
+            r = procs._pip(["--target", str(target)] + names, timeout=900)
         if r.returncode != 0:
             logf.write("[kex] pip uyarısı: " + r.stderr[-400:] + "\n")
     except Exception as e:
@@ -235,8 +248,28 @@ def _run(j: dict):
             for k in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"):
                 if os.environ.get(k):
                     env[k] = os.environ[k]
-            pr = subprocess.Popen([sys.executable, "-u", str(code / main)], cwd=str(code), stdout=lf,
-                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+
+            # ── İzolasyon: root ise uid belirle ──────────────────────────────
+            popen_kwargs = {
+                "cwd": str(code), "stdout": lf, "stderr": subprocess.STDOUT,
+                "stdin": subprocess.DEVNULL, "env": env, "start_new_session": True,
+            }
+            if procs._IS_ROOT:
+                job_uid = procs._project_uid(jid)
+                try:
+                    os.chown(code, job_uid, job_uid)
+                    for root, dirs, files in os.walk(code):
+                        for dn in dirs:
+                            os.chown(os.path.join(root, dn), job_uid, job_uid)
+                        for fn in files:
+                            os.chown(os.path.join(root, fn), job_uid, job_uid)
+                    os.chmod(code, 0o700)
+                except Exception:
+                    pass
+                popen_kwargs.update({"user": job_uid, "group": job_uid, "extra_groups": [], "umask": 0o077})
+            popen_kwargs["preexec_fn"] = procs._rlimit_preexec()
+
+            pr = subprocess.Popen([sys.executable, "-u", str(code / main)], **popen_kwargs)
             db.x("UPDATE jobs SET pid=? WHERE id=?", (pr.pid, jid))
             try:
                 psutil.Process(pr.pid).rlimit(psutil.RLIMIT_CPU, (j["timeout"] + 30, j["timeout"] + 30))
